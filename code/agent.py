@@ -26,13 +26,60 @@ if os.name == "nt":
 
 SYS_NAME = "JARO"
 SYS_VER = "1.0"
-MODEL_CHAT = "jaro-chat"
+
+MODEL_FAST = "jaro-fast"
+MODEL_RESEARCH = "jaro-research"
 MODEL_CODE = "jaro-code"
+MODEL_PRO = "jaro-pro"
+MODEL_CHAT = MODEL_FAST  # alias de compatibilidad
 VISION_MODEL = "moondream"
 
 OLLAMA_HOST = "http://localhost:11434"
 API_GENERATE = f"{OLLAMA_HOST}/api/generate"
 API_TAGS = f"{OLLAMA_HOST}/api/tags"
+API_PS = f"{OLLAMA_HOST}/api/ps"
+
+ENGINES = {
+    "fast": {
+        "model": MODEL_FAST,
+        "base": "huihui_ai/qwen3.5-abliterated:4B",
+        "desc": "Chat diario agil y respuestas rapidas",
+        "temp": 0.35,
+        "commands": "/fast, /chat",
+    },
+    "research": {
+        "model": MODEL_RESEARCH,
+        "base": "huihui_ai/qwen3.5-abliterated:4B",
+        "desc": "Busquedas web (ddgs), PDFs y sintesis documental",
+        "temp": 0.25,
+        "commands": "/research, /investigar",
+    },
+    "code": {
+        "model": MODEL_CODE,
+        "base": "Qwen3-8B-abliterated.Q5_K_M.gguf (local)",
+        "desc": "Programacion, terminal Linux, Python y depuracion",
+        "temp": 0.15,
+        "commands": "/code, /programar",
+    },
+    "pro": {
+        "model": MODEL_PRO,
+        "base": "qwen3.5:9b",
+        "desc": "Razonamiento profundo y problemas complejos",
+        "temp": 0.25,
+        "commands": "/pro, /deep",
+    },
+}
+
+ROLE_ALIASES = {
+    "fast": "fast",
+    "chat": "fast",
+    "research": "research",
+    "investigar": "research",
+    "code": "code",
+    "programar": "code",
+    "pro": "pro",
+    "deep": "pro",
+}
 
 C_PRIMARY = "\033[38;5;45m"
 C_SEC = "\033[38;5;39m"
@@ -46,7 +93,12 @@ BOLD = "\033[1m"
 RESET = "\033[0m"
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+DOC_EXTS = {".pdf", ".docx", ".txt", ".md", ".csv"}
+
+ACTIVE_ROLE = "fast"
+THINK_ENABLED = False
 CURRENT_LOADED_MODEL = None
+MODEL_LOCK = threading.Lock()
 CHAT_MEMORY = []
 
 BASE_DIR = Path.home() / "JohanAI"
@@ -71,7 +123,7 @@ def get_ram_telemetry():
             return f"{used_gb:.1f}/{total_gb:.1f}GB ({pct}%)"
         except Exception:
             pass
-    return "Perfil 4.0GB"
+    return "Perfil 9.7GB"
 
 
 def builtin_get_project():
@@ -170,6 +222,14 @@ except ImportError:
         "run_check": builtin_run_check,
     }
 
+try:
+    from mcp_bridge import call_mcp_tool, MCP_CONFIG_FILE
+except ImportError:
+    MCP_CONFIG_FILE = BASE_DIR / "mcp_config.json"
+
+    def call_mcp_tool(server_name, tool_name, arguments):
+        return "Error: Modulo mcp_bridge.py no disponible."
+
 
 def get_lightpanda_bin():
     lp = shutil.which("lightpanda")
@@ -183,64 +243,147 @@ def get_lightpanda_bin():
 
 def get_installed_ollama_models():
     try:
-        r = requests.get(API_TAGS, timeout=2)
+        r = requests.get(API_TAGS, timeout=3)
         if r.status_code == 200:
-            return [m["name"].split(":")[0] for m in r.json().get("models", [])]
+            names = []
+            for m in r.json().get("models", []):
+                full = m["name"]
+                names.append(full)
+                names.append(full.split(":")[0])
+            return names
     except Exception:
         pass
     return []
 
 
-def resolve_engine(role="chat"):
+def get_running_ollama_models():
+    try:
+        r = requests.get(API_PS, timeout=3)
+        if r.status_code == 200:
+            return [m.get("name", "") for m in r.json().get("models", []) if m.get("name")]
+    except Exception:
+        pass
+    return []
+
+
+def resolve_engine(role=None):
+    target_role = ROLE_ALIASES.get(role or ACTIVE_ROLE, ACTIVE_ROLE)
     installed = get_installed_ollama_models()
-    if role == "code":
-        for c in (MODEL_CODE, "qwen2.5-coder", "jaro-1.0", MODEL_CHAT, "llama3.2"):
-            if c in installed:
-                return c
-    else:
-        for c in (MODEL_CHAT, "llama3.2", MODEL_CODE, "jaro-1.0", "qwen2.5-coder"):
-            if c in installed:
-                return c
-    return MODEL_CHAT
+
+    candidates_map = {
+        "fast": (MODEL_FAST, "huihui_ai/qwen3.5-abliterated:4B", MODEL_RESEARCH, "jaro-chat", "qwen3.5:9b"),
+        "research": (MODEL_RESEARCH, MODEL_FAST, "huihui_ai/qwen3.5-abliterated:4B", "jaro-chat", "qwen3.5:9b"),
+        "code": (MODEL_CODE, MODEL_PRO, "qwen3.5:9b", MODEL_FAST),
+        "pro": (MODEL_PRO, "qwen3.5:9b", MODEL_CODE, MODEL_FAST),
+    }
+
+    for c in candidates_map.get(target_role, (MODEL_FAST,)):
+        if c in installed:
+            return c
+    return ENGINES.get(target_role, ENGINES["fast"])["model"]
+
+
+def unload_model(model_name):
+    """Solicita a Ollama descargar un modelo de RAM inmediatamente (keep_alive: 0)."""
+    if not model_name:
+        return
+    try:
+        requests.post(
+            API_GENERATE,
+            json={"model": model_name, "keep_alive": 0},
+            timeout=15,
+        )
+    except Exception:
+        pass
 
 
 def switch_model_safely(target_model):
-    """Intercala modelos descargando el anterior (keep_alive: 0) para proteger los 4GB de RAM."""
+    """Descarga el modelo anterior (keep_alive: 0) antes de cargar el nuevo para proteger los 9.70 GiB de RAM y evitar swap."""
     global CURRENT_LOADED_MODEL
-    if CURRENT_LOADED_MODEL and CURRENT_LOADED_MODEL != target_model:
-        try:
-            requests.post(API_GENERATE, json={"model": CURRENT_LOADED_MODEL, "keep_alive": 0}, timeout=8)
-        except Exception:
-            pass
-    CURRENT_LOADED_MODEL = target_model
+    with MODEL_LOCK:
+        to_unload = []
+        if CURRENT_LOADED_MODEL and CURRENT_LOADED_MODEL != target_model:
+            to_unload.append(CURRENT_LOADED_MODEL)
+
+        target_base = target_model.split(":")[0]
+        for running in get_running_ollama_models():
+            running_base = running.split(":")[0]
+            if running != target_model and running_base != target_base and running not in to_unload:
+                to_unload.append(running)
+
+        for prev in to_unload:
+            unload_model(prev)
+
+        CURRENT_LOADED_MODEL = target_model
+
+
+def set_active_engine(role, silent=False):
+    global ACTIVE_ROLE
+    norm_role = ROLE_ALIASES.get(role, "fast")
+    prev_role = ACTIVE_ROLE
+    prev_model = CURRENT_LOADED_MODEL or resolve_engine(prev_role)
+    new_model = resolve_engine(norm_role)
+
+    if prev_model and prev_model != new_model:
+        unload_model(prev_model)
+    switch_model_safely(new_model)
+    ACTIVE_ROLE = norm_role
+
+    if not silent:
+        meta = ENGINES[norm_role]
+        think_tag = f"{C_OK}ON{RESET}" if THINK_ENABLED else f"{C_MUTED}OFF{RESET}"
+        print(
+            f"  {C_OK}✓{RESET} Motor activo: {BOLD}{C_PRIMARY}{new_model}{RESET} "
+            f"{C_MUTED}({meta['desc']} | think: {RESET}{think_tag}{C_MUTED} | RAM {get_ram_telemetry()}){RESET}"
+        )
+    return new_model
 
 
 def prewarm_model_async():
     def _warm():
-        m = resolve_engine("chat")
+        if ACTIVE_ROLE != "fast":
+            return
+        m = resolve_engine("fast")
         switch_model_safely(m)
         try:
-            requests.post(API_GENERATE, json={"model": m, "keep_alive": "10m"}, timeout=15)
+            requests.post(
+                API_GENERATE,
+                json={
+                    "model": m,
+                    "keep_alive": "10m",
+                    "think": False,
+                    "options": {
+                        "num_ctx": 4096,
+                        "num_thread": 2,
+                        "num_gpu": 0,
+                    },
+                },
+                timeout=120,
+            )
+            if ACTIVE_ROLE != "fast":
+                unload_model(m)
         except Exception:
             pass
     threading.Thread(target=_warm, daemon=True).start()
 
 
-def _hud_line(plain_left, styled_left, plain_right="", styled_right="", width=72):
+def _hud_line(plain_left, styled_left, plain_right="", styled_right="", width=74):
     inner_w = width - 4
     space = max(1, inner_w - len(plain_left) - len(plain_right))
     return f"{C_FRAME}┃{RESET} {styled_left}{' ' * space}{styled_right} {C_FRAME}┃{RESET}"
 
 
 def mostrar_banner():
-    w = 72
+    w = 74
     proy = str(TOOLS["get_project"]())
-    if len(proy) > 42:
-        proy = "..." + proy[-39:]
+    if len(proy) > 38:
+        proy = "..." + proy[-35:]
 
     ram_info = get_ram_telemetry()
     os_tag = f"{platform.system()} {platform.machine()}"
     lp_ok = get_lightpanda_bin() is not None
+    active_model = resolve_engine(ACTIVE_ROLE)
+    think_str = "ON" if THINK_ENABLED else "OFF"
 
     top = f"{C_FRAME}┏{'━' * (w - 2)}┓{RESET}"
     mid = f"{C_FRAME}┣{'━' * (w - 2)}┫{RESET}"
@@ -251,28 +394,34 @@ def mostrar_banner():
     r1_p = f"RAM {ram_info}"
     r1_s = f"{C_MUTED}RAM{RESET} {C_WARN}{ram_info}{RESET}"
 
-    l2_p = f"  MOTORES: {MODEL_CHAT} <-> {MODEL_CODE}"
-    l2_s = f"  {C_MUTED}MOTORES:{RESET} {C_OK}{MODEL_CHAT} <-> {MODEL_CODE}{RESET}"
+    l2_p = f"  ACTIVO : {active_model} (think:{think_str})"
+    l2_s = f"  {C_MUTED}ACTIVO :{RESET} {C_OK}{BOLD}{active_model}{RESET} {C_MUTED}(think:{C_TEXT}{think_str}{C_MUTED}){RESET}"
     r2_p = f"WEB : {'LIGHTPANDA' if lp_ok else 'NATIVO'}"
     r2_s = f"{C_MUTED}WEB :{RESET} {C_OK if lp_ok else C_WARN}{'LIGHTPANDA' if lp_ok else 'NATIVO'}{RESET}"
 
-    l3_p = f"  SISTEMA: {os_tag}"
-    l3_s = f"  {C_MUTED}SISTEMA:{RESET} {C_TEXT}{os_tag}{RESET}"
+    l3_p = "  MOTORES: /fast /research /code /pro"
+    l3_s = f"  {C_MUTED}MOTORES:{RESET} {C_PRIMARY}/fast{RESET} {C_SEC}/research{RESET} {C_OK}/code{RESET} {C_WARN}/pro{RESET}"
     r3_p = "VISION : OCR + MOONDREAM"
     r3_s = f"{C_MUTED}VISION :{RESET} {C_SEC}OCR + MOONDREAM{RESET}"
 
-    l4_p = f"  RUTA   : {proy}"
-    l4_s = f"  {C_MUTED}RUTA   :{RESET} {C_PRIMARY}{proy}{RESET}"
-    r4_p = "[/help]"
-    r4_s = f"{C_MUTED}[{C_TEXT}/help{C_MUTED}]{RESET}"
+    l4_p = f"  SISTEMA: {os_tag} | 2T CPU"
+    l4_s = f"  {C_MUTED}SISTEMA:{RESET} {C_TEXT}{os_tag}{RESET} {C_MUTED}| 2T CPU{RESET}"
+    r4_p = "[/modelos | /think]"
+    r4_s = f"{C_MUTED}[{C_TEXT}/modelos{C_MUTED} | {C_TEXT}/think{C_MUTED}]{RESET}"
+
+    l5_p = f"  RUTA   : {proy}"
+    l5_s = f"  {C_MUTED}RUTA   :{RESET} {C_PRIMARY}{proy}{RESET}"
+    r5_p = "[/help]"
+    r5_s = f"{C_MUTED}[{C_TEXT}/help{C_MUTED}]{RESET}"
 
     print(f"\n{top}")
     print(_hud_line(l1_p, l1_s, r1_p, r1_s, w))
     print(mid)
     print(_hud_line(l2_p, l2_s, r2_p, r2_s, w))
     print(_hud_line(l3_p, l3_s, r3_p, r3_s, w))
-    print(mid)
     print(_hud_line(l4_p, l4_s, r4_p, r4_s, w))
+    print(mid)
+    print(_hud_line(l5_p, l5_s, r5_p, r5_s, w))
     print(bot)
 
 
@@ -285,10 +434,81 @@ def panel_end(footer_text):
     print(f"\n{C_FRAME}└─[{RESET} {C_MUTED}{footer_text}{RESET} {C_FRAME}]{RESET}")
 
 
+def mostrar_modelos():
+    installed = set(get_installed_ollama_models())
+    running = get_running_ollama_models()
+    ram_info = get_ram_telemetry()
+    think_str = "ON" if THINK_ENABLED else "OFF"
+
+    panel_start("GESTOR MULTIMODELO", f"RAM {ram_info}")
+    for role, meta in ENGINES.items():
+        mname = meta["model"]
+        is_active = (role == ACTIVE_ROLE)
+        is_installed = (mname in installed)
+        marker = f"{C_OK}● ACTIVO{RESET}" if is_active else f"{C_MUTED}○       {RESET}"
+        inst_tag = f"{C_OK}instalado{RESET}" if is_installed else f"{C_WARN}no creado{RESET}"
+        print(
+            f"{C_FRAME}│{RESET} {marker} {BOLD}{C_TEXT}{mname:<14}{RESET} "
+            f"{C_PRIMARY}{meta['commands']:<23}{RESET} [{inst_tag}]"
+        )
+        print(
+            f"{C_FRAME}│{RESET}          {C_MUTED}Base: {meta['base']} | {meta['desc']}{RESET}"
+        )
+
+    vis_installed = VISION_MODEL in installed or f"{VISION_MODEL}:latest" in installed
+    vis_tag = f"{C_OK}instalado{RESET}" if vis_installed else f"{C_WARN}no instalado{RESET}"
+    print(f"{C_FRAME}│{RESET} {C_MUTED}{'─' * 64}{RESET}")
+    print(
+        f"{C_FRAME}│{RESET} {C_SEC}◆ VISION{RESET} {BOLD}{C_TEXT}{VISION_MODEL:<14}{RESET} "
+        f"{C_PRIMARY}{'/vision <ruta>':<23}{RESET} [{vis_tag}] {C_MUTED}(keep_alive: 0){RESET}"
+    )
+    loaded_txt = ", ".join(running) if running else (CURRENT_LOADED_MODEL or "ninguno en memoria")
+    print(
+        f"{C_FRAME}│{RESET} {C_MUTED}En RAM (Ollama):{RESET} {C_TEXT}{loaded_txt}{RESET} "
+        f"{C_MUTED}| Razonamiento (/think):{RESET} {C_OK if THINK_ENABLED else C_MUTED}{think_str}{RESET}"
+    )
+    print(
+        f"{C_FRAME}│{RESET} {C_MUTED}RAM actual:{RESET} {C_WARN}{ram_info}{RESET} "
+        f"{C_MUTED}| Limites: num_ctx=4096, num_thread=2, num_gpu=0{RESET}"
+    )
+    panel_end(f"Motor activo: {resolve_engine(ACTIVE_ROLE)}")
+
+
+def mostrar_estado():
+    ram_info = get_ram_telemetry()
+    lp_bin = get_lightpanda_bin()
+    running = get_running_ollama_models()
+    mcp_count = 0
+    if MCP_CONFIG_FILE.is_file():
+        try:
+            mcp_count = len(json.loads(MCP_CONFIG_FILE.read_text(encoding="utf-8")).get("mcpServers", {}))
+        except Exception:
+            pass
+
+    panel_start("DIAGNOSTICO DEL SISTEMA", f"{SYS_NAME} {SYS_VER}")
+    print(f"{C_FRAME}│{RESET} {C_MUTED}Sistema OS    :{RESET} {C_TEXT}{platform.system()} {platform.release()} ({platform.machine()}){RESET}")
+    print(f"{C_FRAME}│{RESET} {C_MUTED}RAM Fisica    :{RESET} {C_WARN}{ram_info}{RESET}")
+    print(f"{C_FRAME}│{RESET} {C_MUTED}Motor Activo  :{RESET} {C_OK}{resolve_engine(ACTIVE_ROLE)}{RESET} {C_MUTED}(rol: {ACTIVE_ROLE} | think: {'ON' if THINK_ENABLED else 'OFF'}){RESET}")
+    print(f"{C_FRAME}│{RESET} {C_MUTED}Cargado Ollama:{RESET} {C_TEXT}{', '.join(running) if running else 'ninguno'}{RESET}")
+    print(f"{C_FRAME}│{RESET} {C_MUTED}Navegador Web :{RESET} {C_OK if lp_bin else C_WARN}{lp_bin or 'Modo nativo (ddgs + Wikipedia)'}{RESET}")
+    print(f"{C_FRAME}│{RESET} {C_MUTED}Servidores MCP:{RESET} {C_TEXT}{mcp_count} configurados ({MCP_CONFIG_FILE}){RESET}")
+    print(f"{C_FRAME}│{RESET} {C_MUTED}Proyecto      :{RESET} {C_PRIMARY}{TOOLS['get_project']()}{RESET}")
+    panel_end("Diagnostico completado")
+
+
 def mostrar_ayuda():
-    panel_start("MANUAL DE OPERACIONES", f"{SYS_NAME} {SYS_VER}")
+    active_model = resolve_engine(ACTIVE_ROLE)
+    panel_start("MANUAL DE OPERACIONES", f"{SYS_NAME} {SYS_VER} | Activo: {active_model}")
     print(f"""{C_FRAME}│{RESET}
-{C_FRAME}│{RESET}  {C_PRIMARY}{BOLD}01. INGENIERIA Y DESARROLLO (Motor: jaro-code){RESET}
+{C_FRAME}│{RESET}  {C_PRIMARY}{BOLD}01. CAMBIO DE MOTOR Y RAZONAMIENTO (Multimodelo RAM-Safe){RESET}
+{C_FRAME}│{RESET}      {C_TEXT}/fast{RESET} | {C_TEXT}/chat{RESET}             Cambia al motor {C_OK}jaro-fast{RESET} (chat diario agil)
+{C_FRAME}│{RESET}      {C_TEXT}/code{RESET} | {C_TEXT}/programar{RESET}        Cambia al motor {C_OK}jaro-code{RESET} (GGUF local 8B)
+{C_FRAME}│{RESET}      {C_TEXT}/research{RESET} | {C_TEXT}/investigar{RESET}   Cambia a {C_OK}jaro-research{RESET} (con tema: investiga web)
+{C_FRAME}│{RESET}      {C_TEXT}/pro{RESET} | {C_TEXT}/deep{RESET}              Cambia al motor {C_OK}jaro-pro{RESET} (qwen3.5:9b profundo)
+{C_FRAME}│{RESET}      {C_TEXT}/think on{RESET} | {C_TEXT}/think off{RESET}    Activa o desactiva pensamiento interno (actual: {'ON' if THINK_ENABLED else 'OFF'})
+{C_FRAME}│{RESET}      {C_TEXT}/modelos{RESET} | {C_TEXT}/models{RESET}        Lista motores disponibles, motor activo y RAM
+{C_FRAME}│{RESET}
+{C_FRAME}│{RESET}  {C_PRIMARY}{BOLD}02. INGENIERIA Y DESARROLLO (Motor: jaro-code){RESET}
 {C_FRAME}│{RESET}      {C_TEXT}crea una web <desc>{RESET}       Genera HTML5 + CSS3 + JS (soporta imagenes)
 {C_FRAME}│{RESET}      {C_TEXT}crea un script <desc>{RESET}     Programa, compila y prueba codigo Python 3
 {C_FRAME}│{RESET}      {C_TEXT}edita <archivo> <orden>{RESET}   Modifica archivos protegiendo funciones (AST)
@@ -296,24 +516,24 @@ def mostrar_ayuda():
 {C_FRAME}│{RESET}      {C_TEXT}/check{RESET} | {C_TEXT}verificar{RESET}        Ejecuta pruebas de sintaxis y validacion DOM
 {C_FRAME}│{RESET}      {C_TEXT}/preview{RESET} | {C_TEXT}ver{RESET}            Renderiza el proyecto web con Lightpanda
 {C_FRAME}│{RESET}
-{C_FRAME}│{RESET}  {C_PRIMARY}{BOLD}02. INVESTIGACION Y TAREAS COMPUESTAS (jaro-chat + jaro-code){RESET}
-{C_FRAME}│{RESET}      {C_TEXT}investiga <tema>{RESET}          Busca en internet y sintetiza informacion
-{C_FRAME}│{RESET}      {C_TEXT}investiga <tema> y crea una web ...{RESET}  Investiga y construye la web en cadena
+{C_FRAME}│{RESET}  {C_PRIMARY}{BOLD}03. INVESTIGACION WEB Y DOCUMENTOS (Motor: jaro-research){RESET}
+{C_FRAME}│{RESET}      {C_TEXT}/investigar <tema>{RESET}        Busca en internet (ddgs + Wikipedia) y sintetiza
+{C_FRAME}│{RESET}      {C_TEXT}investiga <tema> y crea una web{RESET}  Investiga y construye la web en cadena
 {C_FRAME}│{RESET}      {C_TEXT}/web <url>{RESET} | {C_TEXT}navegar <url>{RESET} Extrae DOM y sintetiza cualquier pagina web
+{C_FRAME}│{RESET}      {C_TEXT}/read <ruta>{RESET} | {C_TEXT}leer <ruta>{RESET} Lee codigo, PDF (.pdf) o Word (.docx)
+{C_FRAME}│{RESET}      {C_TEXT}/vision <ruta> [pregunta]{RESET} Extrae texto (OCR) y analiza con moondream
 {C_FRAME}│{RESET}
-{C_FRAME}│{RESET}  {C_PRIMARY}{BOLD}03. DOCUMENTOS Y VISION ARTIFICIAL{RESET}
-{C_FRAME}│{RESET}      {C_TEXT}/read <ruta>{RESET} | {C_TEXT}leer <ruta>{RESET} Lee archivos de codigo, PDF (.pdf) o Word (.docx)
-{C_FRAME}│{RESET}      {C_TEXT}/vision <ruta> [pregunta]{RESET} Extrae texto (OCR) y analiza imagenes
-{C_FRAME}│{RESET}
-{C_FRAME}│{RESET}  {C_PRIMARY}{BOLD}04. CONTROL DE SISTEMA{RESET}
-{C_FRAME}│{RESET}      {C_TEXT}proyecto <nombre>{RESET} | {C_TEXT}/tree{RESET} | {C_TEXT}/status{RESET} | {C_TEXT}/clear{RESET} | {C_TEXT}/exit{RESET}""")
-    panel_end("Listo para recibir instrucciones")
+{C_FRAME}│{RESET}  {C_PRIMARY}{BOLD}04. MCP, PROYECTOS Y SISTEMA{RESET}
+{C_FRAME}│{RESET}      {C_TEXT}/mcp [srv tool json]{RESET}      Lista o ejecuta herramientas MCP configuradas
+{C_FRAME}│{RESET}      {C_TEXT}proyecto <nombre>{RESET} | {C_TEXT}/tree{RESET} | {C_TEXT}buscar <txt>{RESET} | {C_TEXT}/history{RESET}
+{C_FRAME}│{RESET}      {C_TEXT}/status{RESET} | {C_TEXT}/bench{RESET} | {C_TEXT}/clear{RESET} | {C_TEXT}/help{RESET} | {C_TEXT}/exit{RESET}""")
+    panel_end(f"Motor activo: {active_model} | Listo para recibir instrucciones")
 
 
 def sanitize_identity(text):
     rules = [
-        (r"\bqwen[\s\-]*coder[\s\-]*2\.?5?\b", "JARO 1.0"),
-        (r"\bqwen[\s\-]*2\.?5?\b", "JARO 1.0"),
+        (r"\bqwen[\s\-]*coder[\s\-]*3\.?5?\b", "JARO 1.0"),
+        (r"\bqwen[\s\-]*3\.?5?\b", "JARO 1.0"),
         (r"\bqwen\b", "JARO 1.0"),
         (r"\bllama[\s\-]*3\.?[12]?\b", "JARO 1.0"),
         (r"\bllama\b", "JARO 1.0"),
@@ -328,12 +548,13 @@ def sanitize_identity(text):
     return out
 
 
-def call_ollama_stream(prompt, role="chat", max_tokens=850, temperature=None, print_live=True, in_panel=False):
-    model_name = resolve_engine(role)
+def call_ollama_stream(prompt, role=None, max_tokens=850, temperature=None, print_live=True, in_panel=False):
+    target_role = ROLE_ALIASES.get(role or ACTIVE_ROLE, ACTIVE_ROLE)
+    model_name = resolve_engine(target_role)
     switch_model_safely(model_name)
 
     if temperature is None:
-        temperature = 0.15 if role == "code" else 0.35
+        temperature = ENGINES.get(target_role, ENGINES["fast"])["temp"]
 
     start_t = time.time()
     full_response = []
@@ -341,40 +562,58 @@ def call_ollama_stream(prompt, role="chat", max_tokens=850, temperature=None, pr
     eval_duration = 0
 
     if print_live and not in_panel:
-        panel_start(f"{SYS_NAME} {SYS_VER}", model_name)
+        think_tag = " | think:ON" if THINK_ENABLED else ""
+        panel_start(f"{SYS_NAME} {SYS_VER}", f"{model_name}{think_tag}")
 
     if print_live:
         print(f"{C_FRAME}│{RESET} ", end="", flush=True)
 
+    payload = {
+        "model": model_name,
+        "prompt": prompt,
+        "stream": True,
+        "think": THINK_ENABLED,
+        "keep_alive": "10m",
+        "options": {
+            "temperature": temperature,
+            "num_ctx": 4096,
+            "num_thread": 2,
+            "num_gpu": 0,
+            "num_batch": 256,
+            "num_predict": max_tokens,
+            "repeat_penalty": 1.2,
+            "repeat_last_n": 128,
+        },
+    }
+
     try:
-        resp = requests.post(
-            API_GENERATE,
-            json={
-                "model": model_name,
-                "prompt": prompt,
-                "stream": True,
-                "keep_alive": "10m",
-                "options": {
-                    "temperature": temperature,
-                    "num_ctx": 2048,
-                    "num_batch": 256,
-                    "num_predict": max_tokens,
-                    "repeat_penalty": 1.24,
-                    "repeat_last_n": 128
-                }
-            },
-            stream=True,
-            timeout=180
-        )
+        resp = requests.post(API_GENERATE, json=payload, stream=True, timeout=300)
+        if resp.status_code == 400 and "think" in resp.text.lower():
+            resp.close()
+            fallback_payload = dict(payload)
+            fallback_payload.pop("think", None)
+            resp = requests.post(API_GENERATE, json=fallback_payload, stream=True, timeout=300)
         resp.raise_for_status()
 
         pending = ""
+        in_thinking = False
         for line in resp.iter_lines():
             if not line:
                 continue
             chunk = json.loads(line.decode("utf-8"))
+
+            think_tok = chunk.get("thinking", "")
+            if think_tok and THINK_ENABLED and print_live:
+                if not in_thinking:
+                    in_thinking = True
+                    print(f"{C_MUTED}[Pensamiento] ", end="", flush=True)
+                print(f"{C_MUTED}{think_tok.replace(chr(10), chr(10) + C_FRAME + '│' + RESET + ' ' + C_MUTED)}{RESET}", end="", flush=True)
+
             token = chunk.get("response", "")
             if token:
+                if in_thinking and print_live:
+                    in_thinking = False
+                    print(f"\n{C_FRAME}│{RESET} ", end="", flush=True)
                 full_response.append(token)
                 if print_live:
                     pending = sanitize_identity(pending + token)
@@ -382,6 +621,7 @@ def call_ollama_stream(prompt, role="chat", max_tokens=850, temperature=None, pr
                         emit = pending[:-22]
                         pending = pending[-22:]
                         print(emit.replace("\n", f"\n{C_FRAME}│{RESET} "), end="", flush=True)
+
             if chunk.get("done"):
                 if print_live and pending:
                     pending = sanitize_identity(pending)
@@ -522,18 +762,18 @@ def search_internet(topic, max_results=3):
 
 def investigate_web(full_task):
     clean_topic = extract_clean_topic(full_task)
-    panel_start("INVESTIGACION WEB [jaro-chat]", clean_topic)
+    engine_name = resolve_engine("research")
+    panel_start(f"INVESTIGACION WEB [{engine_name}]", clean_topic)
     web_data = search_internet(clean_topic)
 
     prompt = f"""Informacion verificada sobre '{clean_topic}':
 {web_data[:2000]}
 
 Redacta un resumen historico/tecnico claro, objetivo y bien estructurado en espanol (maximo 4 parrafos cortos, sin repetir ideas) sobre: {clean_topic}"""
-    ans = call_ollama_stream(prompt, role="chat", max_tokens=550, print_live=True, in_panel=True)
+    ans = call_ollama_stream(prompt, role="research", max_tokens=550, print_live=True, in_panel=True)
     remember_turn(f"Investigar {clean_topic}", ans)
     save_memory(clean_topic, "search", ["web"])
 
-    # Verificar si el usuario encadeno la creacion de una web o script en la misma orden
     low = full_task.lower()
     if any(w in low for w in ("crea una web", "haz una web", "genera una web", "pagina web", "sitio web")):
         has_images = any(w in low for w in ("imagen", "imagenes", "imágenes", "fotos", "galeria"))
@@ -544,7 +784,8 @@ Redacta un resumen historico/tecnico claro, objetivo y bien estructurado en espa
 
 def browse_url_with_jaro(url, instruction=""):
     url = clean_input_url(url)
-    panel_start("LIGHTPANDA WEB [jaro-chat]", url)
+    engine_name = resolve_engine("research")
+    panel_start(f"LIGHTPANDA WEB [{engine_name}]", url)
     ok, content = lightpanda_fetch_url(url)
     if not ok:
         print(f"{C_FRAME}│{RESET} {C_ERR}Error: {content}{RESET}")
@@ -553,7 +794,7 @@ def browse_url_with_jaro(url, instruction=""):
 
     orden = instruction if instruction else "Resume de forma clara y estructurada los puntos principales en espanol."
     prompt = f"Contenido extraido de {url}:\n{content[:1900]}\n\nTarea: {orden}"
-    ans = call_ollama_stream(prompt, role="chat", max_tokens=600, print_live=True, in_panel=True)
+    ans = call_ollama_stream(prompt, role="research", max_tokens=600, print_live=True, in_panel=True)
     remember_turn(f"Navegar {url}", ans)
     save_memory(f"navegar: {url}", "web", [url])
 
@@ -611,12 +852,14 @@ def read_any_pc_file(filepath_str):
 
 
 def analyze_image(filepath_str, custom_question=""):
+    global CURRENT_LOADED_MODEL
     p = resolve_pc_path(filepath_str)
     if not p.exists() or not p.is_file():
         print(f"{C_ERR}Error:{RESET} No se encontro la imagen: {p}")
         return
 
-    panel_start("PROCESAMIENTO VISUAL [moondream + jaro-chat]", p.name)
+    synth_model = resolve_engine(ACTIVE_ROLE)
+    panel_start(f"PROCESAMIENTO VISUAL [{VISION_MODEL} + {synth_model}]", p.name)
     ocr_text, img_info = "", ""
     try:
         from PIL import Image
@@ -644,14 +887,24 @@ def analyze_image(filepath_str, custom_question=""):
                 "images": [img_b64],
                 "stream": False,
                 "keep_alive": 0,
-                "options": {"temperature": 0.2, "num_ctx": 1024}
+                "options": {
+                    "temperature": 0.2,
+                    "num_ctx": 4096,
+                    "num_thread": 2,
+                    "num_gpu": 0,
+                },
             },
-            timeout=180
+            timeout=180,
         )
         if resp.status_code == 200:
             vision_desc = resp.json().get("response", "").strip()
     except Exception:
         pass
+    finally:
+        unload_model(VISION_MODEL)
+        with MODEL_LOCK:
+            if CURRENT_LOADED_MODEL == VISION_MODEL:
+                CURRENT_LOADED_MODEL = None
 
     pregunta = custom_question if custom_question else "Explica detalladamente que muestra esta imagen y su contenido."
     prompt_final = f"""Datos extraidos de '{p.name}':
@@ -661,7 +914,7 @@ def analyze_image(filepath_str, custom_question=""):
 
 Responde en espanol de forma directa a: {pregunta}"""
 
-    ans = call_ollama_stream(prompt_final, role="chat", max_tokens=600, print_live=True, in_panel=True)
+    ans = call_ollama_stream(prompt_final, role=ACTIVE_ROLE, max_tokens=600, print_live=True, in_panel=True)
     remember_turn(f"Imagen {p.name}", ans)
     save_memory(f"imagen: {p.name}", "vision", [str(p)])
 
@@ -677,10 +930,12 @@ def analyze_file(filename):
         print(f"{C_ERR}Error:{RESET} {content}")
         return
 
-    panel_start("AUDITORIA TECNICA [jaro-code]", path_obj.name)
-    prompt = f"""Analiza tecnicamente '{path_obj.name}'. Explica su funcionamiento, estructura y mejoras de forma directa:
-{content[:2000]}"""
-    ans = call_ollama_stream(prompt, role="code", max_tokens=650, print_live=True, in_panel=True)
+    target_role = "research" if path_obj.suffix.lower() in DOC_EXTS else "code"
+    engine_name = resolve_engine(target_role)
+    panel_start(f"AUDITORIA TECNICA [{engine_name}]", path_obj.name)
+    prompt = f"""Analiza tecnicamente '{path_obj.name}'. Explica su funcionamiento, estructura y puntos clave de forma directa:
+{content[:2200]}"""
+    ans = call_ollama_stream(prompt, role=target_role, max_tokens=650, print_live=True, in_panel=True)
     remember_turn(f"Analizar {path_obj.name}", ans)
     save_memory(f"analizar: {path_obj.name}", "analyze", [str(path_obj)])
 
@@ -772,7 +1027,6 @@ def generate_code(task, filename, description, extra_context=""):
 Requerimiento: {task}
 Especificacion: {description}
 {extra_context}
-
 REGLAS:
 1. Devuelve UNICAMENTE el codigo fuente de {filename}, sin explicaciones ni texto adicional.
 2. NO uses bloques Markdown (nada de ```).
@@ -822,7 +1076,7 @@ def create_website(task, research_context="", include_images=False):
     print(f"{C_FRAME}│{RESET} {C_OK}✓{RESET} {TOOLS['write_file']('script.js', js_code)}")
 
     web_check = TOOLS["run_check"]("web")
-    if "exit:0" not in web_check and "Codigo de salida: 0" not in web_check:
+    if "exit:0" not in web_check and "Codigo de salida: 0" not in web_check and "Código de salida: 0" not in web_check:
         safe_js = (
             "document.addEventListener('DOMContentLoaded', function() {\n"
             "    const btn = document.getElementById('btn-accion');\n"
@@ -852,7 +1106,7 @@ def create_python_script(task):
     print(f"{C_FRAME}│{RESET} {C_OK}✓{RESET} {TOOLS['write_file'](filename, code)}")
 
     check_res = TOOLS["run_check"]("compile", filename)
-    if "exit:0" not in check_res and "Codigo de salida: 0" not in check_res:
+    if "exit:0" not in check_res and "Codigo de salida: 0" not in check_res and "Código de salida: 0" not in check_res:
         fix_ctx = f"Codigo:\n{code}\nError:\n{check_res}"
         fixed = generate_code(task, filename, "Corrige los errores de sintaxis.", fix_ctx)
         TOOLS["write_file"](filename, fixed)
@@ -904,7 +1158,7 @@ def open_in_browser():
         t = threading.Thread(target=httpd.serve_forever, daemon=True)
         t.start()
         try:
-            ok, rendered = lightpanda_fetch_url(f"[http://127.0.0.1](http://127.0.0.1):{port}/index.html", max_chars=2200)
+            ok, rendered = lightpanda_fetch_url(f"http://127.0.0.1:{port}/index.html", max_chars=2200)
             if ok:
                 for line in rendered.splitlines():
                     print(f"{C_FRAME}│{RESET} {C_TEXT}{line}{RESET}")
@@ -917,6 +1171,47 @@ def open_in_browser():
             os.chdir(prev_cwd)
     else:
         webbrowser.open(index_path.as_uri())
+
+
+def handle_mcp_command(rest):
+    if not rest:
+        panel_start("SERVIDORES MCP", str(MCP_CONFIG_FILE))
+        if not MCP_CONFIG_FILE.is_file():
+            print(f"{C_FRAME}│{RESET} {C_MUTED}No existe {MCP_CONFIG_FILE}.{RESET}")
+        else:
+            try:
+                cfg = json.loads(MCP_CONFIG_FILE.read_text(encoding="utf-8"))
+                servers = cfg.get("mcpServers", {})
+                if not servers:
+                    print(f"{C_FRAME}│{RESET} {C_MUTED}Sin servidores MCP configurados en mcp_config.json.{RESET}")
+                else:
+                    for name, srv in servers.items():
+                        cmd = " ".join([srv.get("command", "")] + srv.get("args", []))
+                        print(f"{C_FRAME}│{RESET} {C_PRIMARY}{name}{RESET} -> {C_TEXT}{cmd}{RESET}")
+            except Exception as e:
+                print(f"{C_FRAME}│{RESET} {C_ERR}Error leyendo mcp_config.json: {e}{RESET}")
+        panel_end("Uso: /mcp <servidor> <herramienta> [json_args]")
+        return
+
+    parts = rest.split(maxsplit=2)
+    if len(parts) < 2:
+        print(f"{C_WARN}Uso:{RESET} /mcp <servidor> <herramienta> [json_args]")
+        return
+
+    srv_name, tool_name = parts[0], parts[1]
+    args = {}
+    if len(parts) == 3:
+        try:
+            args = json.loads(parts[2])
+        except Exception as e:
+            print(f"{C_ERR}Error JSON:{RESET} {e}")
+            return
+
+    panel_start("MCP BRIDGE", f"{srv_name}.{tool_name}")
+    out = call_mcp_tool(srv_name, tool_name, args)
+    for line in str(out).splitlines()[:40]:
+        print(f"{C_FRAME}│{RESET} {C_TEXT}{line}{RESET}")
+    panel_end("Llamada MCP finalizada")
 
 
 def get_history_file():
@@ -936,7 +1231,7 @@ def save_memory(task, action_type, files_touched):
         "proyecto": TOOLS["get_project"]().name,
         "tarea": task,
         "tipo": action_type,
-        "archivos": files_touched
+        "archivos": files_touched,
     })
     hfile.write_text(json.dumps(history[-25:], indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -964,11 +1259,87 @@ def run_all_checks():
 
 
 def route_task(task):
+    global THINK_ENABLED
     task = task.lstrip("* ").strip()
     low = task.lower()
 
     if low in ("/help", "ayuda", "help", "?", "comandos"):
         mostrar_ayuda()
+        return
+
+    if low in ("/modelos", "/models"):
+        mostrar_modelos()
+        return
+
+    if low in ("/status", "estado", "sistema"):
+        mostrar_estado()
+        return
+
+    if low in ("/bench", "benchmark"):
+        call_ollama_stream(
+            "Responde en una sola frase corta confirmando que el motor esta operativo.",
+            role=ACTIVE_ROLE,
+            max_tokens=80,
+            print_live=True,
+            in_panel=False,
+        )
+        return
+
+    if low == "/think" or low.startswith("/think "):
+        parts = low.split(maxsplit=1)
+        if len(parts) == 1:
+            state = f"{C_OK}ON{RESET}" if THINK_ENABLED else f"{C_MUTED}OFF{RESET}"
+            print(f"  {C_PRIMARY}◆{RESET} Modo pensamiento (/think): {state} {C_MUTED}(usa /think on | /think off){RESET}")
+            return
+        arg = parts[1].strip()
+        if arg in ("on", "true", "1", "si", "sí"):
+            THINK_ENABLED = True
+            print(f"  {C_OK}✓{RESET} Pensamiento interno activado ({C_OK}think: True{RESET}).")
+        elif arg in ("off", "false", "0", "no"):
+            THINK_ENABLED = False
+            print(f"  {C_OK}✓{RESET} Pensamiento interno desactivado ({C_MUTED}think: False{RESET}).")
+        else:
+            print(f"  {C_WARN}Uso:{RESET} /think on  o  /think off")
+        return
+
+    # --- COMANDOS MULTIMODELO ---
+    if low in ("/fast", "/chat") or low.startswith(("/fast ", "/chat ")):
+        parts = task.split(maxsplit=1)
+        set_active_engine("fast")
+        if len(parts) == 2 and parts[1].strip():
+            q = parts[1].strip()
+            ans = call_ollama_stream(build_conversational_prompt(q), role="fast", max_tokens=750, print_live=True, in_panel=False)
+            remember_turn(q, ans)
+        return
+
+    if low in ("/code", "/programar") or low.startswith(("/code ", "/programar ")):
+        parts = task.split(maxsplit=1)
+        set_active_engine("code")
+        if len(parts) == 2 and parts[1].strip():
+            q = parts[1].strip()
+            ans = call_ollama_stream(build_conversational_prompt(q), role="code", max_tokens=950, print_live=True, in_panel=False)
+            remember_turn(q, ans)
+        return
+
+    if low in ("/research", "/investigar") or low.startswith(("/research ", "/investigar ")):
+        parts = task.split(maxsplit=1)
+        set_active_engine("research")
+        if len(parts) == 2 and parts[1].strip():
+            investigate_web(parts[1].strip())
+        return
+
+    if low in ("/pro", "/deep") or low.startswith(("/pro ", "/deep ")):
+        parts = task.split(maxsplit=1)
+        set_active_engine("pro")
+        if len(parts) == 2 and parts[1].strip():
+            q = parts[1].strip()
+            ans = call_ollama_stream(build_conversational_prompt(q), role="pro", max_tokens=1000, print_live=True, in_panel=False)
+            remember_turn(q, ans)
+        return
+
+    if low == "/mcp" or low.startswith("/mcp "):
+        parts = task.split(maxsplit=1)
+        handle_mcp_command(parts[1].strip() if len(parts) == 2 else "")
         return
 
     if low in ("/clear", "limpiar", "clear", "reset"):
@@ -1078,11 +1449,10 @@ def route_task(task):
         create_website(task)
         return
 
-    # Enrutamiento dinamico entre jaro-code y jaro-chat
-    is_code = any(w in low for w in ("codigo", "código", "funcion", "función", "python", "javascript", "html", "css", "sql", "linux", "bash", "algoritmo", "error", "bug", "clase", "api"))
-    role = "code" if is_code else "chat"
+    # Consulta directa usando el motor actualmente activo
     full_prompt = build_conversational_prompt(task)
-    ans = call_ollama_stream(full_prompt, role=role, max_tokens=750, print_live=True, in_panel=False)
+    max_tok = 950 if ACTIVE_ROLE in ("code", "pro") else 750
+    ans = call_ollama_stream(full_prompt, role=ACTIVE_ROLE, max_tokens=max_tok, print_live=True, in_panel=False)
     remember_turn(task, ans)
 
 
@@ -1094,9 +1464,11 @@ def main():
         try:
             proj_name = TOOLS["get_project"]().name
             ram_now = get_ram_telemetry().split()[0]
+            active_model = resolve_engine(ACTIVE_ROLE)
+            think_badge = f" {C_OK}think{RESET}" if THINK_ENABLED else ""
             prompt_str = (
                 f"\n{C_PRIMARY}JARO{C_MUTED}@{C_TEXT}{proj_name}{RESET} "
-                f"{C_FRAME}[{C_WARN}{ram_now}{C_FRAME}]{RESET} "
+                f"{C_FRAME}[{C_OK}{active_model}{think_badge} {C_MUTED}|{RESET} {C_WARN}{ram_now}{C_FRAME}]{RESET} "
                 f"{C_PRIMARY}▸{RESET} "
             )
             task = input(prompt_str).strip()
@@ -1110,6 +1482,9 @@ def main():
 
             route_task(task)
 
+        except EOFError:
+            print(f"\n{C_MUTED}Nucleo JARO 1.0 detenido.{RESET}")
+            break
         except KeyboardInterrupt:
             print(f"\n{C_MUTED}Nucleo JARO 1.0 detenido.{RESET}")
             break

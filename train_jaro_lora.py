@@ -10,7 +10,7 @@ from transformers import TrainingArguments
 
 # 1. Cargar arquitectura base en 4-bit para modificar sus pesos
 model, tokenizer = FastLanguageModel.from_pretrained(
-    model_name="unsloth/Qwen2.5-Coder-1.5B-Instruct",
+    model_name="unsloth/Qwen3.5-9B-Instruct",
     max_seq_length=2048,
     load_in_4bit=True,
 )
