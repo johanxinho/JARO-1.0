@@ -6,68 +6,78 @@
 ![RAM](https://img.shields.io/badge/Hardware-9.70%20GiB%20RAM%20%7C%20Dual--Core%20CPU-10B981?style=for-the-badge)
 ![License](https://img.shields.io/badge/License-MIT-06B6D4?style=for-the-badge)
 
-**JARO 1.0** es un sistema de inteligencia artificial autónomo, multimodelo, multimodal y 100% local desarrollado por **Johan Restrepo**. Está optimizado para equipos con **9.70 GiB de RAM y CPU dual-core** (`num_ctx: 4096`, `num_thread: 2`, `num_gpu: 0`), combinando intercambio seguro de motores en RAM (`keep_alive: 0`) para ejecutar chat rápido, investigación web, programación, análisis documental, visión artificial y herramientas MCP sin depender de la nube.
+**JARO 1.0** es un sistema de inteligencia artificial autónomo, multimodelo, multimodal y 100% local desarrollado por **Johan Restrepo**. Está optimizado para equipos con **9.70 GiB de RAM y CPU dual-core** (`num_ctx: 4096`, `num_thread: 2`, `num_gpu: 0`), combinando **enrutamiento híbrido (`/auto` + fijación manual)**, descarga segura de RAM (`keep_alive: 0`) y **acceso real al PC** (terminal Bash y sistema de archivos con control `/yolo on|off`).
 
 ---
 
-## Arquitectura Multimodelo
+## Arquitectura Híbrida y Agente PC
 
-JARO 1.0 opera bajo una arquitectura de **motores especializados intercambiables por comandos** con descarga inmediata del modelo previo (`{"model": modelo_anterior, "keep_alive": 0}`) antes de cargar el siguiente, evitando swap en CPU:
+JARO 1.0 arranca en modo **`/auto`** (sin cargar un segundo LLM para enrutar) y decide en milisegundos el motor óptimo mediante `auto_route_engine()`, descargando siempre el modelo anterior (`{"model": modelo_anterior, "keep_alive": 0}`) antes de cargar el siguiente:
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────┐
 │                       JARO 1.0 // KERNEL HUD (CLI)                     │
-│     Motor Activo · /think on|off · Telemetría RAM · Streaming tok/s    │
+│  [AUTO -> jaro-fast] / [MANUAL -> jaro-code] · /yolo · /think · RAM    │
 └────────────────────────────────────┬───────────────────────────────────┘
                                      │
                                      ▼
 ┌────────────────────────────────────────────────────────────────────────┐
-│                    ORQUESTADOR Y ENRUTADOR (agent.py)                  │
-│   Comandos /fast /research /code /pro · Gestión RAM (keep_alive: 0)    │
+│         ENRUTADOR HÍBRIDO + BUCLE AGÉNTICO (agent.py, max 8 pasos)     │
+│  auto_route_engine() · switch_model_safely(keep_alive:0) · <tool> JSON │
 └───┬────────────────────────────────┼───────────────────────────────┬───┘
     │                                │                               │
     ▼                                ▼                               ▼
 ┌─────────────────────────┐  ┌────────────────────┐  ┌───────────────────┐
-│  NÚCLEO MULTIMODELO     │  │  SANDBOX & CÓDIGO  │  │  WEB, DOCS & MCP  │
-│  (Ollama Local 2T CPU)  │  │     (tools.py)     │  │                   │
+│  NÚCLEO MULTIMODELO     │  │  ACCESO AL PC      │  │  WEB, DOCS & MCP  │
+│  (Ollama Local 2T CPU)  │  │  (/yolo on|off)    │  │                   │
 ├─────────────────────────┤  ├────────────────────┤  ├───────────────────┤
-│ • jaro-fast (4B ablit.) │  │ • Protección AST   │  │ • ddgs + Wiki     │
-│ • jaro-research (4B)    │  │ • Validación DOM   │  │ • Lightpanda      │
-│ • jaro-code (8B GGUF)   │  │ • Compilador Py3   │  │ • PyPDF / DOCX    │
-│ • jaro-pro (qwen3.5:9b) │  │ • Workspace aislado│  │ • OCR + moondream │
-│ • moondream (Visión)    │  │                    │  │ • mcp_bridge.py   │
+│ • jaro-fast (4B ablit.) │  │ • run_shell (Bash) │  │ • ddgs + Wiki     │
+│ • jaro-research (4B)    │  │ • read_file (PC)   │  │ • Lightpanda      │
+│ • jaro-code (8B GGUF)   │  │ • write_file (PC)  │  │ • PyPDF / DOCX    │
+│ • jaro-pro (qwen3.5:9b) │  │ • list_dir (PC)    │  │ • OCR + moondream │
+│ • moondream (Visión)    │  │ • Protección AST   │  │ • mcp_bridge.py   │
 └─────────────────────────┘  └────────────────────┘  └───────────────────┘
 ```
 
 ### Motores Configurados (`num_ctx: 4096`, `num_thread: 2`, `num_gpu: 0`)
 
-| Motor | Modelfile | Modelo Base | Comando | Especialidad |
+| Motor | Modelfile | Modelo Base | Fijación Manual | Auto-enrutamiento (`/auto`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **`jaro-fast`** *(por defecto)* | `Modelfile.fast` | `huihui_ai/qwen3.5-abliterated:4B` | `/fast` · `/chat` | Arranque rápido y chat diario ágil. |
-| **`jaro-research`** | `Modelfile.research` | `huihui_ai/qwen3.5-abliterated:4B` | `/research` · `/investigar` | Búsquedas web (`ddgs`), PDFs, Word y síntesis documental. |
-| **`jaro-code`** | `Modelfile.code` | `/home/johanxinho/modelos_gguf/Qwen3-8B-abliterated.Q5_K_M.gguf` | `/code` · `/programar` | Programación, terminal Linux, Python, web y depuración. |
-| **`jaro-pro`** | `Modelfile.pro` | `qwen3.5:9b` | `/pro` · `/deep` | Razonamiento profundo, arquitectura y problemas complejos. |
+| **`jaro-fast`** *(inicio)* | `Modelfile.fast` | `huihui_ai/qwen3.5-abliterated:4B` | `/fast` · `/chat` | Conversación general, preguntas cortas y tareas rápidas. |
+| **`jaro-research`** | `Modelfile.research` | `huihui_ai/qwen3.5-abliterated:4B` | `/research` · `/investigar` | Investigación, noticias, búsquedas web, PDFs y Word. |
+| **`jaro-code`** | `Modelfile.code` | `/home/johanxinho/modelos_gguf/Qwen3-8B-abliterated.Q5_K_M.gguf` | `/code` · `/programar` | Programación, scripts, debugging, comandos Linux, Git y archivos. |
+| **`jaro-pro`** | `Modelfile.pro` | `qwen3.5:9b` | `/pro` · `/deep` | Razonamiento profundo, arquitectura, matemáticas complejas y análisis a fondo. |
 | **`moondream`** | *(Ollama)* | `moondream:latest` | `/vision` · `/img` | Análisis visual con `keep_alive: 0` (descarga inmediata). |
 
+### Acceso Autónomo al PC y Seguridad (`/yolo on|off`)
+- **Bucle agéntico (hasta 8 pasos por turno):** los cuatro motores reciben en su prompt de sistema las instrucciones de invocación `<tool>{"name": "...", "args": {...}}</tool>` para operar sobre el sistema:
+  - `run_shell(command, timeout=60)`: ejecuta comandos Bash reales y devuelve `returncode`, `stdout` y `stderr`.
+  - `read_file(path)`: lee archivos del sistema (código, texto, PDF, Word) con límite seguro de caracteres para `num_ctx: 4096`.
+  - `write_file(path, content)`: crea o sobrescribe archivos en rutas permitidas por el usuario.
+  - `list_dir(path)`: lista archivos y directorios.
+- **`/yolo off` *(por defecto)*:** ejecuta consultas y comandos de lectura automáticamente, pero solicita confirmación **`[s/N]`** antes de comandos destructivos (`rm`, `sudo`, `chmod`, `chown`, `dd`, `mkfs`, `kill`, `reboot`, `shutdown`) o escrituras fuera del directorio actual.
+- **`/yolo on`:** ejecución 100% autónoma sin pedir confirmación.
+
 ### Gestión de Memoria RAM y Timeouts
-- **Exclusión mutua en RAM:** al cambiar entre motores (manual o automáticamente en herramientas), JARO envía `{"model": modelo_anterior, "keep_alive": 0}` a `/api/generate` antes de cargar el nuevo modelo para evitar swap.
-- **Visión sin retención:** `analyze_image()` ejecuta `moondream` con `"keep_alive": 0` y libera memoria inmediatamente al finalizar.
-- **Timeouts adaptados a CPU dual-core:** `timeout=300` en `call_ollama_stream()` y `timeout=120` en `prewarm_model_async()`.
-- **Control de pensamiento:** `/think off` por defecto para máxima velocidad; `/think on` activa `"think": True` cuando se requiere ver razonamiento paso a paso.
+- **Exclusión mutua en RAM:** al cambiar de motor (en modo `/auto` o manual), `switch_model_safely()` envía `{"model": modelo_anterior, "keep_alive": 0}` a `/api/generate` antes de cargar el nuevo modelo para evitar swap.
+- **Visión sin retención:** `analyze_image()` ejecuta `moondream` con `"keep_alive": 0` y libera memoria inmediatamente.
+- **Timeouts:** `timeout=300` en `call_ollama_stream()` y `timeout=120` en `prewarm_model_async()`.
 
 ---
 
 ## Catálogo Completo de Comandos
 
-### 1. Cambio de Motor y Razonamiento
+### 1. Enrutador Híbrido, Autonomía PC y Razonamiento
 | Comando | Alias | Descripción |
 | :--- | :--- | :--- |
-| `/fast` | `/chat` | Cambia al motor `jaro-fast` (acepta consulta directa: `/fast <pregunta>`). |
-| `/code` | `/programar` | Cambia al motor `jaro-code` desde el GGUF local 8B (`/code <consulta>`). |
-| `/research` | `/investigar` | Cambia a `jaro-research`; si incluye texto (`/investigar <tema>`), ejecuta investigación web directa. |
-| `/pro` | `/deep` | Cambia al motor `jaro-pro` (`qwen3.5:9b`) para razonamiento profundo. |
-| `/think on` | `/think off` | Activa o desactiva `"think": True/False` en las llamadas a Ollama (por defecto `off`). |
-| `/modelos` | `/models` | Lista todos los motores, indica el motor activo, estado instalado y uso actual de RAM. |
+| `/auto` | — | Activa el modo automático (activo por defecto): elige el motor según la consulta. |
+| `/fast` | `/chat` | Desactiva `/auto` y fija manualmente `jaro-fast` (acepta consulta: `/fast <texto>`). |
+| `/code` | `/programar` | Desactiva `/auto` y fija manualmente `jaro-code` desde el GGUF local 8B. |
+| `/research` | `/investigar` | Desactiva `/auto` y fija `jaro-research`; con tema (`/investigar <tema>`), investiga en web. |
+| `/pro` | `/deep` | Desactiva `/auto` y fija manualmente `jaro-pro` (`qwen3.5:9b`). |
+| `/yolo on` | `/yolo off` | Activa/desactiva ejecución autónoma sin confirmación (por defecto `off`). |
+| `/think on` | `/think off` | Activa/desactiva `"think": True/False` en Ollama (por defecto `off`). |
+| `/modelos` | `/models` | Muestra modo `AUTO`/`MANUAL`, motores, estado `/yolo`, `/think` y RAM actual. |
 
 ### 2. Ingeniería y Desarrollo (`jaro-code`)
 | Comando | Alias | Descripción |
@@ -95,7 +105,7 @@ JARO 1.0 opera bajo una arquitectura de **motores especializados intercambiables
 | `proyecto <nombre>` | — | Crea o cambia la carpeta de trabajo activa dentro de `workspace/`. |
 | `/tree` | `archivos`, `ls` | Lista los archivos y tamaños del proyecto activo. |
 | `buscar <texto>` | — | Busca cadenas de texto dentro de todos los archivos del proyecto actual. |
-| `/status` | `estado`, `sistema` | Muestra diagnóstico de sistema operativo, RAM, motor activo, MCP y rutas. |
+| `/status` | `estado`, `sistema` | Muestra diagnóstico de OS, RAM, modo `AUTO`/`MANUAL`, `/yolo`, MCP y rutas. |
 | `/bench` | `benchmark` | Ejecuta una prueba rápida de latencia y `tokens/segundo` con el motor activo. |
 | `/history` | `memoria`, `historial` | Muestra el registro persistente de operaciones realizadas en el proyecto. |
 | `/clear` | `limpiar`, `reset` | Reinicia la memoria conversacional de corto plazo. |
