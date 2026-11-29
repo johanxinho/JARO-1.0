@@ -1,0 +1,26 @@
+{
+  "artex": {
+    "bin": "artex",
+    "gui": true,
+    "args_default": [],
+    "descripcion": "Aplicacion Artex"
+  },
+  "re_app": {
+    "bin": "gdb",
+    "gui": false,
+    "args_default": [],
+    "descripcion": "Depurador binario (gdb, cutter, ghidra o radare2)"
+  },
+  "readelf": {
+    "bin": "readelf",
+    "gui": false,
+    "args_default": ["-a"],
+    "descripcion": "Inspector de cabeceras y simbolos ELF"
+  },
+  "strings": {
+    "bin": "strings",
+    "gui": false,
+    "args_default": [],
+    "descripcion": "Extractor de cadenas legibles en binarios"
+  }
+}

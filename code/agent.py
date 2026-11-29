@@ -20,6 +20,20 @@ from pathlib import Path
 from socketserver import TCPServer
 import requests
 
+_CODE_DIR = str(Path(__file__).resolve().parent)
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+for _path in (_CODE_DIR, _REPO_ROOT):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+from plugins.app_bridge import (
+    launch_apps_simultaneous,
+    list_active_apps,
+    read_any_file,
+    run_parallel_cli,
+)
+from research_tools import search_local_docs, web_search
+
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 if os.name == "nt":
@@ -95,22 +109,35 @@ ENGINES = {
 
 TOOLS_SYSTEM_PROMPT = """
 Tienes acceso real al PC del usuario mediante herramientas del sistema.
-Cuando la peticion requiera consultar informacion real del PC (disco, kernel, CPU, RAM, procesos, red, archivos, carpetas), ejecutar comandos o modificar archivos, NUNCA inventes ni adivines datos: responde UNICAMENTE con un bloque <tool> en JSON valido y deten tu salida inmediatamente despues de </tool>:
+Cuando la peticion requiera consultar informacion real del PC (disco, kernel, CPU, RAM, procesos, red, archivos, PDFs, carpetas), investigar en internet o documentos locales, ejecutar comandos, modificar archivos, construir proyectos o trabajar con aplicaciones locales (como artex y re_app), NUNCA inventes ni adivines datos: responde UNICAMENTE con un bloque <tool> en JSON valido y deten tu salida inmediatamente despues de </tool>:
 <tool>{"name": "NOMBRE", "args": {...}}</tool>
 
 Herramientas disponibles:
 - run_shell: ejecuta un comando en Bash. Args: {"command": "comando bash", "timeout": 60}
-- read_file: lee cualquier archivo del sistema. Args: {"path": "/ruta/al/archivo"}
+- read_file: lee cualquier archivo del sistema (.pdf, .docx, codigo o texto) en cualquier ruta. Para PDFs acepta parametros opcionales start_page y end_page. Args: {"path": "/ruta/al/archivo", "start_page": 1, "end_page": 5}
 - write_file: crea o sobrescribe un archivo en cualquier ruta permitida. Args: {"path": "/ruta/al/archivo", "content": "contenido"}
 - list_dir: lista archivos y carpetas de una ruta. Args: {"path": "/ruta"}
+- web_search: busca informacion tecnica actualizada en internet y extrae contenido; si no hay conexion devuelve [MODO_OFFLINE]. Args: {"query": "consulta tecnica", "max_results": 4}
+- search_local_docs: busca informacion relevante en documentos locales del equipo (.pdf, .docx, .txt, .md, .py, .json, .csv). Args: {"query": "palabras clave", "max_files": 5}
+- launch_apps_simultaneous: abre varias aplicaciones registradas en paralelo (ej. artex y re_app). Args: {"app_keys": ["artex", "re_app"], "target_path": "/ruta/opcional"}
+- run_parallel_cli: ejecuta comandos CLI de varias herramientas en paralelo y combina sus salidas para cruzar resultados. Args: {"tasks": {"artex": "comando artex", "re_app": "comando re_app"}, "timeout": 30}
+- list_active_apps: lista el estado de las aplicaciones integradas configuradas y los procesos activos lanzados en esta sesion. Args: {}
 
-Ejemplo:
+Ejemplos:
 <tool>{"name": "run_shell", "args": {"command": "df -h && uname -a"}}</tool>
+<tool>{"name": "read_file", "args": {"path": "/ruta/al/documento.pdf", "start_page": 1, "end_page": 5}}</tool>
+<tool>{"name": "web_search", "args": {"query": "arquitectura fastapi python mejores practicas", "max_results": 4}}</tool>
+<tool>{"name": "search_local_docs", "args": {"query": "especificacion proyecto", "max_files": 5}}</tool>
+<tool>{"name": "launch_apps_simultaneous", "args": {"app_keys": ["artex", "re_app"], "target_path": "/ruta/al/objetivo"}}</tool>
+<tool>{"name": "run_parallel_cli", "args": {"tasks": {"artex": "artex --info", "re_app": "cutter --version"}, "timeout": 30}}</tool>
 
 Reglas estrictas:
 1. Emite como maximo UN bloque <tool>...</tool> por paso y espera el resultado en OBSERVACION_HERRAMIENTA.
 2. Cuando recibas OBSERVACION_HERRAMIENTA con los datos reales suficientes, responde al usuario en espanol con los valores exactos obtenidos y SIN emitir otro bloque <tool>.
-3. Si la consulta es conversacional o teorica y no requiere acceder al PC, responde directamente sin usar <tool>.
+3. Cuando el usuario pida revisar un PDF o cualquier archivo en cualquier ruta, usa read_file indicando start_page y end_page (para paginar PDFs y leer rangos especificos de paginas).
+4. Cuando el usuario pida trabajar en simultaneo con artex y su aplicacion de ingenieria inversa (re_app), usa launch_apps_simultaneous con ["artex", "re_app"] para abrir ambas en paralelo, o run_parallel_cli para ejecutar sus comandos CLI en paralelo y cruzar resultados; usa list_active_apps si necesitas consultar las apps integradas y procesos activos.
+5. Antes de construir o disenar proyectos (codigo, scripts, aplicaciones, arquitectura o soluciones tecnicas), investiga primero con web_search y search_local_docs para reunir informacion actualizada y referencias locales. Si web_search devuelve [MODO_OFFLINE], NO te detengas ni pidas conexion: continua inmediatamente en modo offline usando search_local_docs y tu conocimiento tecnico interno hasta completar el proyecto.
+6. Si la consulta es conversacional o teorica y no requiere acceder al PC ni investigar, responde directamente sin usar <tool>.
 """.strip()
 
 ROLE_ALIASES = {
@@ -682,7 +709,9 @@ def mostrar_ayuda():
 {C_FRAME}│{RESET}      {C_TEXT}/modelos{RESET} | {C_TEXT}/models{RESET}        Muestra modo AUTO/MANUAL, motores, YOLO y RAM
 {C_FRAME}│{RESET}
 {C_FRAME}│{RESET}  {C_PRIMARY}{BOLD}02. HERRAMIENTAS AUTONOMAS DEL PC (Bucle hasta {MAX_AGENT_STEPS} pasos){RESET}
-{C_FRAME}│{RESET}      El modelo invoca automaticamente: {C_TEXT}run_shell{RESET}, {C_TEXT}read_file{RESET}, {C_TEXT}write_file{RESET}, {C_TEXT}list_dir{RESET}
+{C_FRAME}│{RESET}      El modelo invoca automaticamente: {C_TEXT}run_shell{RESET}, {C_TEXT}read_file{RESET}, {C_TEXT}write_file{RESET}, {C_TEXT}list_dir{RESET},
+{C_FRAME}│{RESET}      {C_TEXT}web_search{RESET}, {C_TEXT}search_local_docs{RESET}, {C_TEXT}launch_apps_simultaneous{RESET},
+{C_FRAME}│{RESET}      {C_TEXT}run_parallel_cli{RESET}, {C_TEXT}list_active_apps{RESET}
 {C_FRAME}│{RESET}      Ej: "revisa espacio libre en disco y version del kernel Linux"
 {C_FRAME}│{RESET}
 {C_FRAME}│{RESET}  {C_PRIMARY}{BOLD}03. INGENIERIA Y DESARROLLO (Motor: jaro-code){RESET}
@@ -796,16 +825,23 @@ def sys_run_shell(command, timeout=60):
         return f"Error ejecutando comando: {e}"
 
 
-def sys_read_file(path, max_chars=3000):
+def sys_read_file(path, start_page=1, end_page=None, max_chars=6500):
     if not path:
         return "Error: ruta vacia."
-    p, content = read_any_pc_file(str(path))
-    if p is None:
-        return f"Error: {content}"
-    total = len(content)
-    if total > max_chars:
-        return f"Archivo: {p} ({total} chars, mostrando primeros {max_chars}):\n{content[:max_chars]}\n... [truncado]"
-    return f"Archivo: {p} ({total} chars):\n{content}"
+    try:
+        s_page = max(1, int(start_page)) if start_page is not None else 1
+    except (TypeError, ValueError):
+        s_page = 1
+    try:
+        e_page = int(end_page) if end_page is not None else s_page + 4
+    except (TypeError, ValueError):
+        e_page = s_page + 4
+    try:
+        m_chars = max(100, int(max_chars)) if max_chars is not None else 6500
+    except (TypeError, ValueError):
+        m_chars = 6500
+    resolved = resolve_pc_path(str(path))
+    return read_any_file(str(resolved), start_page=s_page, end_page=e_page, max_chars=m_chars)
 
 
 def sys_write_file(path, content):
@@ -904,7 +940,17 @@ def extract_tool_call(text):
     args = data.get("args") if isinstance(data.get("args"), dict) else data.get("arguments")
     if not isinstance(args, dict):
         args = {k: v for k, v in data.items() if k not in ("name", "tool", "args", "arguments")}
-    if name not in ("run_shell", "read_file", "write_file", "list_dir"):
+    if name not in (
+        "run_shell",
+        "read_file",
+        "write_file",
+        "list_dir",
+        "web_search",
+        "search_local_docs",
+        "launch_apps_simultaneous",
+        "run_parallel_cli",
+        "list_active_apps",
+    ):
         return None
     return name, args
 
@@ -915,8 +961,11 @@ def execute_pc_tool(name, args):
         timeout = args.get("timeout", 60)
         return sys_run_shell(cmd, timeout=timeout)
     if name == "read_file":
-        p = args.get("path") or args.get("filepath") or args.get("file") or ""
-        return sys_read_file(p)
+        p = args.get("path") or args.get("file_path") or args.get("filepath") or args.get("file") or ""
+        start_page = args.get("start_page", 1)
+        end_page = args.get("end_page")
+        max_chars = args.get("max_chars", 6500)
+        return sys_read_file(p, start_page=start_page, end_page=end_page, max_chars=max_chars)
     if name == "write_file":
         p = args.get("path") or args.get("filepath") or args.get("file") or ""
         content = args.get("content", "")
@@ -924,6 +973,41 @@ def execute_pc_tool(name, args):
     if name == "list_dir":
         p = args.get("path") or args.get("dir") or "."
         return sys_list_dir(p)
+    if name == "web_search":
+        query = str(args.get("query") or args.get("q") or "").strip()
+        if not query:
+            return "[ERROR] Consulta vacia para web_search."
+        try:
+            max_results = max(1, min(int(args.get("max_results", 4)), 10))
+        except (TypeError, ValueError):
+            max_results = 4
+        return web_search(query, max_results=max_results)
+    if name == "search_local_docs":
+        query = str(args.get("query") or args.get("q") or "").strip()
+        if not query:
+            return "[ERROR] Consulta vacia para search_local_docs."
+        try:
+            max_files = max(1, min(int(args.get("max_files", 5)), 15))
+        except (TypeError, ValueError):
+            max_files = 5
+        return search_local_docs(query, max_files=max_files)
+    if name == "launch_apps_simultaneous":
+        app_keys = args.get("app_keys") or args.get("apps") or []
+        if isinstance(app_keys, str):
+            app_keys = [k.strip() for k in app_keys.split(",") if k.strip()]
+        target_path = args.get("target_path") or args.get("path") or ""
+        return launch_apps_simultaneous(list(app_keys), target_path=str(target_path))
+    if name == "run_parallel_cli":
+        tasks = args.get("tasks") or args.get("commands") or {}
+        if not isinstance(tasks, dict):
+            return "[ERROR] El parametro 'tasks' debe ser un diccionario {\"nombre\": \"comando\"}."
+        try:
+            timeout = max(1, min(int(args.get("timeout", 30)), 300))
+        except (TypeError, ValueError):
+            timeout = 30
+        return run_parallel_cli({str(k): str(v) for k, v in tasks.items()}, timeout=timeout)
+    if name == "list_active_apps":
+        return list_active_apps()
     return f"Herramienta desconocida: {name}"
 
 
@@ -1139,8 +1223,14 @@ def run_agent_turn(user_task, role_override=None):
         summary_arg = (
             tool_args.get("command")
             or tool_args.get("cmd")
+            or tool_args.get("query")
+            or tool_args.get("q")
             or tool_args.get("path")
+            or tool_args.get("file_path")
             or tool_args.get("filepath")
+            or tool_args.get("app_keys")
+            or tool_args.get("apps")
+            or (list(tool_args.get("tasks").keys()) if isinstance(tool_args.get("tasks"), dict) else None)
             or json.dumps(tool_args, ensure_ascii=False)[:100]
         )
         panel_start(f"HERRAMIENTA [{step}/{MAX_AGENT_STEPS}]", f"{tool_name} -> {str(summary_arg)[:80]}")

@@ -13,3 +13,5 @@ env/
 lightpanda
 lightpanda.exe
 backup-*/
+Modelfile.uncensored
+apps_config.json
